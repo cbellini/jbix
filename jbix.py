@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import csv
+import json
 import logging
 import os
 import pathlib
@@ -26,7 +27,7 @@ import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 
 # load_dotenv() must run before importing jbi modules: jbix/jira.py and
 # jbix/bugzilla.py read credentials via os.getenv() at module-import time.
@@ -35,10 +36,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import yaml
+from bugzilla.exceptions import BugzillaError
 from jira.exceptions import JIRAError
 
 import jbix.sync as sync_fns
+from jbix import paths
 from jbix.bugzilla import (
+    BUGZILLA_API_KEY,
     BZ_FETCH_BATCH_SIZE,
     BZ_ID_BATCH_SIZE,
     BugzillaClient,
@@ -47,6 +51,7 @@ from jbix.bugzilla import (
 from jbix.config import CACHE_PATH as JBI_CONFIG_CACHE
 from jbix.config import (
     all_tags,
+    describe_tag,
     get_enabled_flags,
     get_jira_project,
     get_linked_project_excludes,
@@ -62,7 +67,7 @@ from jbix.health import (
     run_diff_check,
     run_health_check,
 )
-from jbix.jira import JiraClient
+from jbix.jira import CreateComponentRefused, JiraClient, QuietEditRefused
 from jbix.people import PeopleClient
 from jbix.snapshots import has_snapshot, record_snapshot
 
@@ -78,6 +83,9 @@ JIRA_LEGACY_URL = os.getenv("JIRA_LEGACY_URL", "https://jira.mozilla.com")
 # Browse-URL prefixes recognized when parsing a Jira key OUT of a see_also link.
 # (Display/link construction always uses the canonical JIRA_LINK_PREFIX.)
 JIRA_BROWSE_PREFIXES = tuple(f"{u}/browse/" for u in (JIRA_URL, JIRA_LEGACY_URL) if u)
+# An issue key at the start of what follows /browse/, and nothing after it that
+# is part of the key: PROJECT-123, in any case, then a query, fragment or slash.
+_JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-\d+(?=$|[?#/])", re.IGNORECASE)
 
 
 def _jira_key_from_link(link) -> str | None:
@@ -91,11 +99,15 @@ def _jira_key_from_link(link) -> str | None:
         return None
     for prefix in JIRA_BROWSE_PREFIXES:
         if link.startswith(prefix):
-            return link[len(prefix):]
+            # A link can carry a query (Atlassian's ?atlOrigin=… tracking), a
+            # fragment or a trailing slash, none of which is part of the key; and
+            # a project page (/browse/FXP) is not an issue at all.
+            match = _JIRA_KEY_RE.match(link[len(prefix):])
+            return match.group(0).upper() if match else None  # Jira accepts any case
     return None
 BUGZILLA_URL = os.getenv("BUGZILLA_URL", "bugzilla.mozilla.org")
 _BUGZILLA_BUG_URL_RE = re.compile(rf"https?://{re.escape(BUGZILLA_URL)}/show_bug\.cgi\?id=(\d+)")
-TAGS_YAML = pathlib.Path(__file__).parent / "tags.yaml"
+TAGS_YAML: pathlib.Path | None = None  # None means the data directory's tags.yaml
 OUTPUT_DIR = pathlib.Path("output")  # dir for updates / broken-link / link-candidate CSVs
 CACHE_TTL = 60 * 60  # seconds — cached data expires after 1 hour
 
@@ -156,9 +168,10 @@ REVERSE_SUPPORTED: frozenset[str] = frozenset({"assignee", "summary", "priority"
 
 def load_tags() -> dict:
     """Load tags.yaml (component lists keyed by whiteboard tag)."""
-    if not TAGS_YAML.exists():
+    path = TAGS_YAML or paths.tags_file()
+    if not path.exists():
         return {}
-    with open(TAGS_YAML) as f:
+    with open(path) as f:
         return yaml.safe_load(f) or {}
 
 
@@ -193,6 +206,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process every whiteboard tag in the JBI config",
     )
     parser.add_argument(
+        "--exclude-tags", nargs="+", metavar="TAG",
+        help="Whiteboard tag(s) to leave out of those selected by --tags, --group "
+             "and --all-tags (e.g. --all-tags --exclude-tags bz-ffx-core)",
+    )
+    parser.add_argument(
         "--mode", choices=["preview", "prompt", "apply", "check"], default="check",
         help="check=health+diff (default), preview=dry-run, prompt=confirm each, apply=make changes",
     )
@@ -220,6 +238,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--remote-links", action="store_true", default=False,
         help="Ensure each Jira issue has a remote link back to its Bugzilla bug (extension: not managed by JBI)",
     )
+    parser.add_argument(
+        "--create-components", dest="create_components", action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Create a component the tag's Jira project lacks, rather than leave it missing "
+             "(default: follows create_components in the tag's JBI config). Needs project admin, "
+             "and adds the component to the project for everyone: agree it with the project's "
+             "owners first",
+    )
+    parser.add_argument(
+        "--notify", action="store_true", default=False,
+        help="Notify issue watchers of field edits in prompt and apply modes. Edits are quiet by "
+             "default, which Jira allows only project admins; agree this with the project's "
+             "owners first. Status changes and new links always notify",
+    )
 
     # Direction
     parser.add_argument(
@@ -242,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass the local data cache and fetch fresh data from Bugzilla and Jira",
     )
     parser.add_argument(
+        "--data-dir", type=pathlib.Path, metavar="DIR",
+        help=f"Directory holding snapshots/, latest/, groups.yaml and tags.yaml "
+             f"(default: ${paths.DATA_DIR_ENV}, else the current directory)",
+    )
+    parser.add_argument(
         "--debug", action="store_true", default=False,
         help="Enable debug logging",
     )
@@ -250,8 +287,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ignore JBI config defaults; only sync fields explicitly passed on the command line",
     )
     parser.add_argument(
-        "--no-report", action="store_true", default=False,
-        help="Skip regenerating output/report.html after a run that recorded snapshots",
+        "--no-site", "--no-report", dest="no_site", action="store_true", default=False,
+        help="Skip rebuilding the drift site (output/site/) after a run that recorded snapshots",
     )
     return parser
 
@@ -278,6 +315,20 @@ def effective_flags(tag: str, args: argparse.Namespace) -> set[str]:
             enabled.add(flag)
 
     return enabled
+
+
+def _jbi_detail(tag: str, enabled: set[str], create_components: bool | None = None) -> dict:
+    """JBI's config for ``tag`` and the fields this run compared, for the drift report.
+
+    The two differ when a run overrides JBI, as the daily report's ``--no-assignee``
+    does, and the report says so rather than leave readers to assume the config's
+    fields were all compared. ``--[no-]create-components`` is recorded the same way.
+    """
+    detail = {**describe_tag(tag), "compared": sorted(enabled)}
+    if create_components is not None:
+        detail["components"]["create_components"] = {
+            "value": create_components, "default": False, "run": True}
+    return detail
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +369,23 @@ def show_sync_plan(args: argparse.Namespace, tag_configs: list[tuple]) -> None:
 # ---------------------------------------------------------------------------
 # Cache helpers
 # ---------------------------------------------------------------------------
+
+def check_bugzilla_access(mode: str, api_key: str | None = None) -> None:
+    """Allow an anonymous Bugzilla client in check mode only, saying so; exit otherwise.
+
+    Anonymous queries return public bugs only, which is what a published drift report
+    wants: restricted bugs never reach a snapshot. Every other mode exists to change
+    data, so it needs to see every bug, and --mode apply would otherwise fail on its
+    first Bugzilla write rather than before it starts.
+    """
+    if (api_key if api_key is not None else BUGZILLA_API_KEY):
+        return
+    if mode == "check":
+        print(f"{Colors.YELLOW}Bugzilla: anonymous, public bugs only{Colors.RESET}")
+        return
+    logger.error(f"--mode {mode} needs BUGZILLA_API_KEY; only --mode check can run anonymously.")
+    sys.exit(1)
+
 
 def _cache_is_fresh(path: pathlib.Path) -> bool:
     return path.is_file() and (time.time() - path.stat().st_mtime) < CACHE_TTL
@@ -388,6 +456,7 @@ def _fetch_bugzilla(tag: str, bugz: BugzillaClient) -> list:
             "dupe_of",
             "duplicates",
             "estimated_time",
+            "groups",
             "keywords",
             "priority",
             "product",
@@ -452,6 +521,53 @@ def _fetch_jira(jira_project: str, jira: JiraClient) -> dict:
     return jira_issues
 
 
+# Several whiteboard tags can share one Jira project (DENG has four), and
+# _fetch_jira fetches the whole project regardless of tag. So the Jira side is
+# cached per project, and within a run a project is fetched at most once: the
+# first tag to need it fetches it, and later tags get it from the memo.
+#
+# The memo holds the pickled bytes, not the dict, and every tag unpickles its
+# own copy. Sync functions write to jira_info in place (sync_status sets
+# "resolution" even in check mode), and a bug carrying two tags on the same
+# project is processed once per tag, so a shared dict would let one tag's
+# writes hide drift from the next.
+
+def _jira_cache_path(jira_project: str) -> pathlib.Path:
+    return pathlib.Path("cache", f"jira_{jira_project}.pickle")
+
+
+def _load_jira_issues(jira_project: str, memo: dict, refresh: bool) -> tuple[dict | None, str, bool]:
+    """Return (issues, cache status, fetched this run) without touching Jira.
+
+    issues is None when the project has to be fetched: it is not in this run's
+    memo, and its cache file is missing, expired, or bypassed by --refresh.
+    """
+    path = _jira_cache_path(jira_project)
+    if jira_project in memo:
+        entry = memo[jira_project]
+        return pickle.loads(entry["data"])["issues"], f"shared ({entry['tag']})", entry["fetched"]
+    if not refresh and _cache_is_fresh(path):
+        data = path.read_bytes()
+        memo[jira_project] = {"data": data, "tag": "cache", "fetched": False}
+        return pickle.loads(data)["issues"], _cache_status(path), False
+    return None, _cache_status(path, forced=refresh), True
+
+
+def _store_jira_issues(jira_project: str, jira_issues: dict, memo: dict, tag: str, fetched: bool) -> None:
+    """Write a project's issues to its cache file and to this run's memo."""
+    data = pickle.dumps({"issues": jira_issues})
+    path = _jira_cache_path(jira_project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    memo[jira_project] = {"data": data, "tag": tag, "fetched": fetched}
+
+
+def _invalidate_jira_issues(jira_project: str, memo: dict) -> None:
+    """Forget a project's issues after Jira was written to, so the next tag re-fetches."""
+    _jira_cache_path(jira_project).unlink(missing_ok=True)
+    memo.pop(jira_project, None)
+
+
 def _exclude_projects(keys: list[str], excludes: list[str]) -> list[str]:
     """Drop Jira keys whose project prefix (before the hyphen) is in excludes.
 
@@ -499,6 +615,9 @@ def _bugzilla_results_to_dict(bugzilla_results: list, jira_project: str, exclude
             "keywords": b.keywords,
             "regressed_by": list(b.regressed_by) if hasattr(b, "regressed_by") else [],
             "regressions": list(b.regressions) if hasattr(b, "regressions") else [],
+            # In any security group: visible only with a key, and kept out of the
+            # report's per-bug rows (see _diff_metrics and find_broken_links).
+            "restricted": bool(getattr(b, "groups", None)),
             "see_also_bugs": see_also_bugs,
             "see_also_jira_keys": _exclude_projects(see_also_jira_keys, excludes),
             "priority": b.priority,
@@ -561,6 +680,80 @@ def _collect_external_ids(bugzilla_bugs: dict, enabled: set) -> set[int]:
 
 # Sentinel stored in the resolution cache for keys confirmed not to exist in Jira.
 _KEY_MISSING = object()
+
+# What key resolution learned, kept between runs. Only the expensive answers are
+# kept: keys that moved project (each found by a GET of its own) and keys that do
+# not exist. A key found as it is costs a share of one batched search, so it is
+# looked up again. Each entry is rechecked after KEY_RECHECK_DAYS, since an issue
+# can move again. In GitHub Actions, cache/ lives in the Actions cache.
+KEY_MOVES_PATH = pathlib.Path("cache", "jira_key_moves.json")
+KEY_RECHECK_DAYS = 30
+
+
+def _load_dated(path: pathlib.Path, field: str, today: date) -> dict[str, tuple]:
+    """Entries of a remembered-answers file still inside KEY_RECHECK_DAYS, as
+    {key: (value, day checked)}. Missing, unreadable or malformed entries are left out."""
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    fresh = {}
+    for key, entry in saved.items():
+        try:
+            day = date.fromisoformat(entry["checked"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (today - day).days < KEY_RECHECK_DAYS:
+            fresh[key] = (entry.get(field), day)
+    return fresh
+
+
+def _save_dated(path: pathlib.Path, field: str, entries: dict, checked: dict, today: date) -> int:
+    """Write {key: value} as a remembered-answers file, keeping the day each was
+    checked (today for those learned this run); return how many were written."""
+    out = {key: {field: value, "checked": checked.get(key, today).isoformat()}
+           for key, value in sorted(entries.items())}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(out, indent=1) + "\n")
+    os.replace(tmp, path)
+    return len(out)
+
+
+def load_key_moves(path: pathlib.Path = KEY_MOVES_PATH, today: date | None = None) -> tuple[dict, dict]:
+    """Return (cache, checked): a resolution cache seeded with the entries still
+    fresh, and the day each was last checked. Missing or unreadable is empty."""
+    fresh = _load_dated(path, "key", today or date.today())
+    cache = {k: _KEY_MISSING if v is None else v for k, (v, _) in fresh.items()}
+    return cache, {k: day for k, (_, day) in fresh.items()}
+
+
+def save_key_moves(cache: dict, checked: dict, path: pathlib.Path = KEY_MOVES_PATH,
+                   today: date | None = None) -> int:
+    """Write the moved and missing keys in ``cache``, keeping the day each was
+    checked (today for those learned this run); return how many were written."""
+    kept = {k: None if v is _KEY_MISSING else v for k, v in cache.items()
+            if v is _KEY_MISSING or v != k}
+    return _save_dated(path, "key", kept, checked, today or date.today())
+
+
+# The Bugzilla bugs each orphaned Jira issue's remote links point at, kept between
+# runs like the key moves: finding them costs a Jira request per issue, and a
+# remote link rarely changes. Whether each bug is restricted is checked every run,
+# since a bug can be made public. See find_orphaned_issues.
+ORPHAN_BUGS_PATH = pathlib.Path("cache", "jira_orphan_bugs.json")
+
+
+def load_orphan_bugs(path: pathlib.Path = ORPHAN_BUGS_PATH, today: date | None = None) -> tuple[dict, dict]:
+    """Return (cache, checked): {issue key: [bug ids]} still fresh, and when each was checked."""
+    fresh = _load_dated(path, "bugs", today or date.today())
+    return ({k: [int(b) for b in (v or [])] for k, (v, _) in fresh.items()},
+            {k: day for k, (_, day) in fresh.items()})
+
+
+def save_orphan_bugs(cache: dict, checked: dict, path: pathlib.Path = ORPHAN_BUGS_PATH,
+                     today: date | None = None) -> int:
+    return _save_dated(path, "bugs", cache, checked, today or date.today())
 
 
 def _resolve_jira_keys(keys: set[str], jira_client, cache: dict) -> dict[str, str]:
@@ -690,7 +883,7 @@ def _find_bugs_via_see_also(jira_keys: list[str], bugz: BugzillaClient) -> dict[
     found: dict[str, dict] = {}
     for i in range(0, len(keys), BZ_SEE_ALSO_BATCH_SIZE):
         chunk = keys[i:i + BZ_SEE_ALSO_BATCH_SIZE]
-        query: dict = {"include_fields": ["id", "whiteboard", "see_also"]}
+        query: dict = {"include_fields": ["id", "whiteboard", "see_also", "groups"]}
         n = 1
         query[f"f{n}"], query[f"j{n}"] = "OP", "OR"
         n += 1
@@ -710,12 +903,61 @@ def _find_bugs_via_see_also(jira_keys: list[str], bugz: BugzillaClient) -> dict[
             matches = [b for b in bugs if _see_also_exact_match(b, key)]
             if matches:
                 b = min(matches, key=lambda x: x.id)
-                found[key] = {"id": b.id, "whiteboard": b.whiteboard}
+                found[key] = {
+                    "id": b.id,
+                    "whiteboard": b.whiteboard,
+                    "restricted": bool(getattr(b, "groups", None)),
+                }
     return found
 
 
+# A Bugzilla bug's link, as a Jira remote link records it.
+_BUG_LINK_RE = re.compile(r"(?:show_bug\.cgi\?id=|bugzil\.la/)(\d+)")
+
+
+def _orphan_bug_ids(key: str, jira_client, cache: dict) -> list[int]:
+    """The bugs a Jira issue's remote links point at, remembered in ``cache``."""
+    if key not in cache:
+        try:
+            links = jira_client.remote_links(key)
+        except JIRAError:
+            links = []
+        urls = (getattr(getattr(link, "object", None), "url", "") or "" for link in links)
+        cache[key] = sorted({int(m.group(1)) for u in urls if (m := _BUG_LINK_RE.search(u))})
+    return cache[key]
+
+
+def _restricted_bugs(bug_ids: list[int], bugz: BugzillaClient) -> set[int]:
+    """Which of ``bug_ids`` are restricted to a security group.
+
+    One batched query returns the bugs this client can see, with their groups: a
+    visible bug in a group is restricted. A bug the query does not return is asked
+    for alone, since only then does Bugzilla say why: error 102, not authorised,
+    is a restricted bug an anonymous client cannot see; 101 is no bug at all.
+    """
+    visible: dict[int, bool] = {}
+    for i in range(0, len(bug_ids), BZ_ID_BATCH_SIZE):
+        batch = bug_ids[i:i + BZ_ID_BATCH_SIZE]
+        bugs = retry_on_transient(
+            lambda b=batch: bugz.client.query(
+                {"id": ",".join(str(x) for x in b), "include_fields": ["id", "groups"]}),
+            description=f"Bugzilla visibility check ({len(batch)} bugs)",
+        ) or []
+        for bug in bugs:
+            visible[bug.id] = bool(getattr(bug, "groups", None))
+    restricted = {bug_id for bug_id, in_group in visible.items() if in_group}
+    for bug_id in (b for b in bug_ids if b not in visible):
+        try:
+            bugz.client.getbug(bug_id, include_fields=["id"])
+        except BugzillaError as e:
+            if BugzillaError.get_bugzilla_error_code(e) == 102:
+                restricted.add(bug_id)
+    return restricted
+
+
 def find_orphaned_issues(
-    tag: str, bugzilla_bugs: dict, jira_issues: dict, bugz: BugzillaClient
+    tag: str, bugzilla_bugs: dict, jira_issues: dict, bugz: BugzillaClient,
+    jira_client=None, orphan_cache: dict | None = None,
 ) -> list[dict]:
     """Return Jira issues labelled for ``tag`` that no fetched bug links to.
 
@@ -725,6 +967,11 @@ def find_orphaned_issues(
     is resolved back to its bug via ``see_also`` to record the bug id and reason
     (``whiteboard-removed`` if the bug still references it but dropped the tag;
     ``stale-label`` if nothing on the Bugzilla side references it any more).
+
+    A stale-label orphan may instead belong to a restricted bug, which an anonymous
+    client cannot see, so it would be reported as broken when it is not. Given
+    ``jira_client``, each is traced to its bugs through the issue's remote links
+    (remembered in ``orphan_cache``), and one whose bug is restricted is left out.
     """
     linked = {
         k for b in bugzilla_bugs.values() if not b.get("external")
@@ -738,9 +985,22 @@ def find_orphaned_issues(
     )
 
     found = _find_bugs_via_see_also(candidates, bugz)
+    hidden: set[str] = set()
+    stale = [k for k in candidates if k not in found]
+    if jira_client is not None and stale:
+        cache = orphan_cache if orphan_cache is not None else {}
+        bugs_of = {k: _orphan_bug_ids(k, jira_client, cache) for k in stale}
+        restricted = _restricted_bugs(sorted({b for ids in bugs_of.values() for b in ids}), bugz)
+        hidden = {k for k, ids in bugs_of.items() if restricted & set(ids)}
+        if hidden:
+            logger.info(f"[{tag}] Left out {len(hidden)} orphaned Jira issue(s) whose bug is restricted")
     rows = []
     for key in candidates:
+        if key in hidden:
+            continue
         bug = found.get(key)
+        if bug is not None and bug.get("restricted"):
+            continue  # a restricted bug's id stays out of the report
         if bug is None:
             bug_id, bug_url, reason = "", "", "stale-label"
         else:
@@ -764,7 +1024,7 @@ def find_orphaned_issues(
 
 def find_broken_links(
     bugzilla_bugs: dict, dropped: list, jira_client, cache: dict,
-    *, tag: str, jira_issues: dict, bugz: BugzillaClient,
+    *, tag: str, jira_issues: dict, bugz: BugzillaClient, orphan_cache: dict | None = None,
 ) -> list[dict]:
     """Return broken links in both directions, tagged with a ``direction`` field.
 
@@ -777,11 +1037,14 @@ def find_broken_links(
 
     ``jira→bug`` rows: orphaned Jira issues from :func:`find_orphaned_issues`.
     """
+    # Restricted bugs are left out entirely: a row would publish the bug's id.
+    restricted = {b["id"] for b in bugzilla_bugs.values() if b.get("restricted")}
     key_to_bugs: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for bug_id, bug_url, key in dropped:
-        key_to_bugs[key].append((bug_id, bug_url))
+        if bug_id not in restricted:
+            key_to_bugs[key].append((bug_id, bug_url))
     for bug_info in bugzilla_bugs.values():
-        if bug_info.get("external"):
+        if bug_info.get("external") or bug_info.get("restricted"):
             continue
         for key in bug_info.get("see_also_jira_keys") or []:
             key_to_bugs[key].append((bug_info["id"], bug_info["url"]))
@@ -803,7 +1066,8 @@ def find_broken_links(
                 })
         rows.sort(key=lambda r: (r["bug_id"], r["jira_key"]))
 
-    rows.extend(find_orphaned_issues(tag, bugzilla_bugs, jira_issues, bugz))
+    rows.extend(find_orphaned_issues(tag, bugzilla_bugs, jira_issues, bugz,
+                                     jira_client=jira_client, orphan_cache=orphan_cache))
     return rows
 
 
@@ -887,26 +1151,31 @@ def _fetch_external_bugs(
 
 def _fetch_remote_links_parallel(
     jira_issues: dict, bugz_data: dict, jira: JiraClient
-) -> None:
+) -> int:
     """Fetch and attach remote links for paired Jira issues (in-place).
 
     Only fetches for keys that appear in a bug's see_also AND exist in jira_issues,
-    avoiding unnecessary calls for unlinked issues. Fetched sequentially with a small
-    delay to avoid Jira rate limiting (350-token bucket).
+    avoiding unnecessary calls for unlinked issues, and skips any that already carry
+    remote links, since the per-project cache keeps links fetched for a sibling tag.
+    Fetched sequentially with a small delay to avoid Jira rate limiting (350-token
+    bucket). Returns how many were fetched, so the caller knows to re-save the cache.
     """
-    paired_keys = sorted(
+    paired_keys = sorted({
         key
         for bug_info in bugz_data.values()
         for key in bug_info["jira"]
-        if key in jira_issues
-    )
+        if key in jira_issues and "remote_links" not in jira_issues[key]
+    })
     total = len(paired_keys)
+    if not total:
+        return 0
     logger.info(f"Fetching remote links for {total} paired Jira issues...")
     for i, key in enumerate(paired_keys, 1):
         if i % 50 == 0:
             logger.info(f"  [{i}/{total}] fetching remote links...")
         jira_issues[key]["remote_links"] = jira.client.remote_links(key)
         time.sleep(0.15)
+    return total
 
 
 def fetch_data(
@@ -1106,6 +1375,9 @@ def _get_components_for_tag(tag: str, tags: dict) -> list[str] | None:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.data_dir:
+        # Everything that resolves a data path reads this when called (jbix.paths).
+        os.environ[paths.DATA_DIR_ENV] = str(args.data_dir)
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -1124,9 +1396,17 @@ def main() -> None:
     explicit_tags = list(args.tags or [])
     if args.all_tags:
         explicit_tags += all_tags()
-    run_tags = resolve_tags(explicit_tags, args.group or [])
+    exclude_tags = args.exclude_tags or []
+    run_tags = resolve_tags(explicit_tags, args.group or [], exclude_tags)
+    # An excluded tag that was never selected is most likely a typo or a renamed tag,
+    # which would otherwise leave the tag it meant to drop silently included.
+    if unmatched := [t for t in exclude_tags if t not in resolve_tags(explicit_tags, args.group or [])]:
+        logger.warning(f"--exclude-tags: not among the selected tags, ignored: {', '.join(unmatched)}")
     if not run_tags:
-        logger.error("No tags to process — pass --tags, --group, and/or --all-tags.")
+        if exclude_tags and resolve_tags(explicit_tags, args.group or []):
+            logger.error("No tags to process — --exclude-tags removed every selected tag.")
+        else:
+            logger.error("No tags to process — pass --tags, --group, and/or --all-tags.")
         sys.exit(1)
 
     # Resolve each tag to its Jira project + effective flags
@@ -1143,11 +1423,13 @@ def main() -> None:
         logger.error("No valid tags found in JBI config. Exiting.")
         sys.exit(1)
 
+    check_bugzilla_access(args.mode)
     show_sync_plan(args, tag_configs)
 
     is_check = args.mode == "check"
     bugz = BugzillaClient(mode="preview" if is_check else args.mode)
     jira = JiraClient(mode="preview" if is_check else args.mode)
+    jira.notify = args.notify
     people = PeopleClient(token) if (token := os.getenv("PEOPLE_API_TOKEN")) else None
     if people:
         logger.info("People directory lookup enabled")
@@ -1158,14 +1440,26 @@ def main() -> None:
     per_tag_metrics: list[dict] = []
     run_ts = datetime.now()       # shared by every snapshot recorded this run
     captured = False              # True once any tag records a snapshot
-    # Shared across tags so a renamed key is resolved (and missing keys recorded) only once.
-    resolved_key_cache: dict = {}
+    refused = None                # QuietEditRefused or CreateComponentRefused, if Jira stopped one
+    # Shared across tags so a renamed key is resolved (and missing keys recorded) only
+    # once, and seeded from earlier runs (load_key_moves) so it is not resolved daily.
+    resolved_key_cache, key_checked = load_key_moves()
+    # Which bugs each orphaned Jira issue belongs to, likewise kept between runs.
+    orphan_bugs, orphan_checked = load_orphan_bugs()
+    if resolved_key_cache:
+        logger.info(f"Remembered {len(resolved_key_cache)} moved or missing Jira keys from earlier runs")
+    # Jira project → this run's pickled issues, so a project shared by several tags
+    # is fetched once. See _load_jira_issues.
+    jira_memo: dict = {}
 
     for tag, jira_project, enabled in tag_configs:
         print(f"\n{Colors.BOLD}[{tag}]{Colors.RESET} → {Colors.CYAN}{jira_project}{Colors.RESET}")
         print("─" * 60)
 
         mappings = get_mappings(tag)
+        if args.create_components is not None:
+            # The command line wins over JBI's config, as it does for each field.
+            mappings["jira_components"]["create_components"] = args.create_components
         excludes = get_linked_project_excludes(tag)
 
         # ── Check mode: pre-compute components (health check runs after fetch) ─
@@ -1175,7 +1469,6 @@ def main() -> None:
 
         # ── Sync ────────────────────────────────────────────────────────────
         cache_bugz_path = pathlib.Path("cache", f"{tag}_bugzilla.pickle")
-        cache_jira_path = pathlib.Path("cache", f"{tag}_jira.pickle")
         cache_bugz_path.parent.mkdir(parents=True, exist_ok=True)
         need_remote_links = "remote_links" in enabled
 
@@ -1185,63 +1478,43 @@ def main() -> None:
         if not args.reverse and "components" in enabled:
             project_components = jira.client.project_components(jira_project)
 
-        # Determine freshness of each cache independently
+        # Bugzilla is cached per tag; Jira per project, shared across this run's tags.
         bugz_fresh = not args.refresh and _cache_is_fresh(cache_bugz_path)
-        jira_fresh = not args.refresh and _cache_is_fresh(cache_jira_path)
-        # Record a snapshot only when fresh data was fetched (cache busted), or when
-        # this tag has no history yet — avoids redundant identical rows and the extra
-        # Bugzilla count queries on warm-cache runs.
-        should_record = (not bugz_fresh) or (not jira_fresh) or not has_snapshot(tag)
-        jira_meta: dict | None = None
-
-        # Peek at the Jira cache to verify remote links were included if needed
-        if jira_fresh:
-            with cache_jira_path.open("rb") as f:
-                jira_meta = pickle.load(f)
-            if need_remote_links and not jira_meta.get("has_remote_links"):
-                logger.info(f"[{tag}] Jira cache lacks remote links — re-fetching")
-                jira_fresh = False
-
         bugz_cache_status = _cache_status(cache_bugz_path, forced=args.refresh)
-        jira_cache_status = _cache_status(cache_jira_path, forced=args.refresh)
+        jira_issues, jira_cache_status, jira_fetched = _load_jira_issues(
+            jira_project, jira_memo, args.refresh
+        )
+        # Record a snapshot only when fresh data was fetched this run, for this tag or
+        # (on the Jira side) a sibling tag sharing the project, or when this tag has no
+        # history yet — avoids redundant identical rows and the extra Bugzilla count
+        # queries on warm-cache runs.
+        should_record = (not bugz_fresh) or jira_fetched or not has_snapshot(tag)
 
-        if bugz_fresh and jira_fresh:
-            with cache_bugz_path.open("rb") as f:
-                bugz_data = pickle.load(f)
-            jira_issues = jira_meta["issues"]
-
-        elif not bugz_fresh and not jira_fresh:
+        if not bugz_fresh and jira_issues is None:
             # Both stale — fetch in parallel
             with ThreadPoolExecutor(max_workers=2) as pool:
                 bz_future = pool.submit(_fetch_bugzilla, tag, bugz)
                 jira_future = pool.submit(_fetch_jira, jira_project, jira)
                 bugzilla_results = bz_future.result()
                 jira_issues = jira_future.result()
-            bugz_data = _bugzilla_results_to_dict(bugzilla_results, jira_project, excludes)
-            if need_remote_links:
-                _fetch_remote_links_parallel(jira_issues, bugz_data, jira)
-            with cache_bugz_path.open("wb") as f:
-                pickle.dump(bugz_data, f)
-            with cache_jira_path.open("wb") as f:
-                pickle.dump({"issues": jira_issues, "has_remote_links": need_remote_links}, f)
-
         elif not bugz_fresh:
-            # Only Bugzilla stale
             bugzilla_results = _fetch_bugzilla(tag, bugz)
-            bugz_data = _bugzilla_results_to_dict(bugzilla_results, jira_project, excludes)
-            with cache_bugz_path.open("wb") as f:
-                pickle.dump(bugz_data, f)
-            jira_issues = jira_meta["issues"]
+        elif jira_issues is None:
+            jira_issues = _fetch_jira(jira_project, jira)
 
-        else:
-            # Only Jira stale
+        if bugz_fresh:
             with cache_bugz_path.open("rb") as f:
                 bugz_data = pickle.load(f)
-            jira_issues = _fetch_jira(jira_project, jira)
-            if need_remote_links:
-                _fetch_remote_links_parallel(jira_issues, bugz_data, jira)
-            with cache_jira_path.open("wb") as f:
-                pickle.dump({"issues": jira_issues, "has_remote_links": need_remote_links}, f)
+        else:
+            bugz_data = _bugzilla_results_to_dict(bugzilla_results, jira_project, excludes)
+            with cache_bugz_path.open("wb") as f:
+                pickle.dump(bugz_data, f)
+
+        jira_needs_store = jira_project not in jira_memo   # fetched just now, by this tag
+        if need_remote_links and _fetch_remote_links_parallel(jira_issues, bugz_data, jira):
+            jira_needs_store = True
+        if jira_needs_store:
+            _store_jira_issues(jira_project, jira_issues, jira_memo, tag, fetched=jira_fetched)
 
         dropped_jira_keys: list = []
         bugzilla_bugs = _merge_bug_data(bugz_data, jira_issues, dropped=dropped_jira_keys)
@@ -1278,13 +1551,13 @@ def main() -> None:
                 diff_metrics = run_diff_check(jira.updates, bugzilla_bugs, enabled)
             broken_links = find_broken_links(
                 bugzilla_bugs, dropped_jira_keys, jira.client, resolved_key_cache,
-                tag=tag, jira_issues=jira_issues, bugz=bugz,
+                tag=tag, jira_issues=jira_issues, bugz=bugz, orphan_cache=orphan_bugs,
             )
             print_broken_links(broken_links)
             write_broken_links_csv(tag, broken_links)
             if should_record:
                 record_snapshot(tag, jira_project, health_metrics, diff_metrics, run_ts,
-                                broken_links=broken_links)
+                                broken_links=broken_links, jbi=_jbi_detail(tag, enabled, args.create_components))
                 captured = True
             per_tag_metrics.append({
                 "jira_project": jira_project,
@@ -1304,6 +1577,10 @@ def main() -> None:
             else:
                 run_forward_sync(bugzilla_bugs, enabled, mappings, jira_project, bugz, jira,
                                  project_components=project_components, people=people)
+        except (QuietEditRefused, CreateComponentRefused) as e:
+            # Stop syncing, but let the rest of the run finish: the snapshot, the
+            # caches and the audit trail of what was already changed.
+            refused = e
         finally:
             # Record a snapshot for forward runs (apply/prompt/preview). The updates
             # gathered above are the pre-apply drift; capture before they are cleared.
@@ -1319,10 +1596,10 @@ def main() -> None:
                 )
                 broken_links = find_broken_links(
                     bugzilla_bugs, dropped_jira_keys, jira.client, resolved_key_cache,
-                    tag=tag, jira_issues=jira_issues, bugz=bugz,
+                    tag=tag, jira_issues=jira_issues, bugz=bugz, orphan_cache=orphan_bugs,
                 )
                 record_snapshot(tag, jira_project, health_metrics, diff_metrics, run_ts,
-                                broken_links=broken_links)
+                                broken_links=broken_links, jbi=_jbi_detail(tag, enabled, args.create_components))
                 captured = True
             all_updates.extend(bugz.updates)
             all_updates.extend(jira.updates)
@@ -1330,12 +1607,18 @@ def main() -> None:
                 cache_bugz_path.unlink(missing_ok=True)
                 logger.info(f"[{tag}] Bugzilla cache cleared (data changed)")
             if jira.applied:
-                cache_jira_path.unlink(missing_ok=True)
-                logger.info(f"[{tag}] Jira cache cleared (data changed)")
+                _invalidate_jira_issues(jira_project, jira_memo)
+                logger.info(f"[{tag}] Jira cache cleared for {jira_project} (data changed)")
             bugz.updates = []
             jira.updates = []
             bugz.applied = False
             jira.applied = False
+        if refused:
+            break
+
+    save_orphan_bugs(orphan_bugs, orphan_checked)
+    saved = save_key_moves(resolved_key_cache, key_checked)
+    logger.debug(f"Saved {saved} moved or missing Jira keys to {KEY_MOVES_PATH}")
 
     if is_check:
         # Cross-tag totals to the console (only meaningful with more than one tag)
@@ -1345,15 +1628,48 @@ def main() -> None:
     else:
         write_updates_csv(all_updates)
 
-    # Regenerate the HTML report from the snapshot store after any run that
-    # recorded at least one snapshot. build_report() always writes the whole
-    # store to output/report.html — full report plus every group and per-tag
-    # view — so no per-tag or per-group loop is needed here.
-    if captured and not args.no_report:
-        import make_report
+    # Rebuild the drift site from the whole store after any run that recorded at
+    # least one snapshot, so every tag, group and overview page is current.
+    if captured and not args.no_site:
+        from jbix.site import DEFAULT_OUT, build_site
 
-        make_report.build_report()
-        print(f"\n{Colors.CYAN}→ Wrote output/report.html (all tags, group and per-tag views){Colors.RESET}")
+        out = build_site(DEFAULT_OUT)
+        print(f"\n{Colors.CYAN}→ Built the drift site: {out / 'index.html'}{Colors.RESET}")
+
+    if refused:
+        message = (create_component_refused_message(refused) if isinstance(refused, CreateComponentRefused)
+                   else quiet_edit_refused_message(refused))
+        print(message, file=sys.stderr)
+        sys.exit(2)
+
+
+def create_component_refused_message(e: CreateComponentRefused) -> str:
+    """What to do when Jira will not let this user create a component in a project."""
+    return (
+        f"\n{Colors.YELLOW}Stopped: Jira refused to create the component {e.name!r} in {e.project}."
+        f"{Colors.RESET}\n"
+        f"Creating components needs the Administer Projects permission on {e.project}, which you\n"
+        f"don't have. No later tags were synced. Changes made before this were, and\n"
+        f"output/updates.csv lists every change this run proposed.\n\n"
+        f"To carry on, either:\n"
+        f"  - ask a {e.project} project admin to add the missing components, then sync again, or\n"
+        f"  - ask one to run this for you."
+    )
+
+
+def quiet_edit_refused_message(e: QuietEditRefused) -> str:
+    """What to do when Jira will not let this user edit a project's issues quietly."""
+    return (
+        f"\n{Colors.YELLOW}Stopped: Jira refused to edit {e.key} without notifying its watchers."
+        f"{Colors.RESET}\n"
+        f"Quiet edits need the Administer Projects permission on {e.project}, which you don't have.\n"
+        f"The change to {e.key} was not made, and no later tags were synced. Changes made before\n"
+        f"it were, and output/updates.csv lists every change this run proposed.\n\n"
+        f"To carry on, either:\n"
+        f"  - ask a {e.project} project admin to run this, or to give you that permission, or\n"
+        f"  - rerun with --notify, which emails each issue's watchers about every edit.\n"
+        f"    Agree that with {e.project}'s owners first."
+    )
 
 
 if __name__ == "__main__":

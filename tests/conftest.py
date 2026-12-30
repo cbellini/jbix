@@ -28,7 +28,18 @@ def make_jira(mode: str = "apply") -> JiraClient:
     client.applied = False
     client.users = {}
     client.handled_link_ids = set()
+    client.notify = False
     return client
+
+
+@pytest.fixture(autouse=True)
+def _forget_loaded_jbi_config():
+    """jbix.config remembers the last config it read, for describe_tag's line numbers
+    and permalink. A test that patches get_config would otherwise see another test's."""
+    import jbix.config as config
+    config._loaded.update(raw=None, commit=None)
+    yield
+    config._loaded.update(raw=None, commit=None)
 
 
 @pytest.fixture

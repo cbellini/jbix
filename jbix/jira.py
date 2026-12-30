@@ -14,8 +14,39 @@ from jbix.constants import JIRA_SEVERITY_FIELD, Colors
 logger = logging.getLogger(__name__)
 
 JIRA_URL = os.getenv("JIRA_URL", "https://mozilla-hub.atlassian.net")
+# Where API calls go, when that is not the site itself. An Atlassian service
+# account's token only works through Atlassian's API gateway,
+# https://api.atlassian.com/ex/jira/<cloud id>, while links in Bugzilla and in the
+# report still name the site, so JIRA_URL stays the site's address.
+JIRA_API_URL = os.getenv("JIRA_API_URL") or JIRA_URL
 JIRA_API_USER = os.getenv("JIRA_API_USER")
 JIRA_API_KEY = os.getenv("JIRA_API_KEY")
+
+# Part of Jira's 403 when an edit asks not to notify watchers and the caller may
+# not: that needs the Administer Projects permission on the issue's project.
+_QUIET_EDIT_REFUSED = "discard the user notification"
+
+
+class QuietEditRefused(Exception):
+    """Jira refused to edit an issue without notifying its watchers.
+
+    Only a project admin (or Jira admin) may edit quietly, so the run stops here
+    rather than notify anyone unasked: see ``--notify`` in jbix.py.
+    """
+
+    def __init__(self, key: str):
+        self.key = key
+        self.project = key.rsplit("-", 1)[0]
+        super().__init__(f"Jira refused to edit {key} without notifying its watchers")
+
+
+class CreateComponentRefused(Exception):
+    """Jira refused to create a component, which needs project admin."""
+
+    def __init__(self, project: str, name: str):
+        self.project = project
+        self.name = name
+        super().__init__(f"Jira refused to create component {name!r} in {project}")
 
 
 class JiraClient:
@@ -26,9 +57,12 @@ class JiraClient:
     modes are respected.
     """
 
-    def __init__(self, mode: str = "preview"):
-        self.client = JIRA(JIRA_URL, basic_auth=(JIRA_API_USER, JIRA_API_KEY))
+    def __init__(self, mode: str = "preview", notify: bool = False):
+        self.client = JIRA(JIRA_API_URL, basic_auth=(JIRA_API_USER, JIRA_API_KEY))
         self.mode = mode
+        # Field edits are quiet unless asked otherwise, which Jira allows only a
+        # project admin; see _update. Transitions and new links always notify.
+        self.notify = notify
         self.updates: list[dict] = []
         self.applied: bool = False
         self.users: dict = {}
@@ -46,6 +80,7 @@ class JiraClient:
         jira_after,
         bug_field: str | None = None,
         bug_value=None,
+        absent: list | None = None,
     ) -> None:
         bug_id = bug_info['id']
         jira_key = jira_info['key']
@@ -82,6 +117,9 @@ class JiraClient:
             "jira_field": jira_field,
             "jira_before": jira_before,
             "jira_after": jira_after,
+            # Values the change needs that Jira does not have, such as a component
+            # missing from the project. Only components set it.
+            **({"absent": absent} if absent else {}),
         })
 
     def _ask(self, question: str, valid: str = "ynq") -> str:
@@ -110,10 +148,24 @@ class JiraClient:
             return False
         raise SystemExit("Aborted by user")
 
-    def _update(self, key: str, field: str, value) -> None:
+    def _update(self, key: str, field: str, value, confirmed: bool = False) -> None:
+        """Set one field of an issue, quietly unless ``notify`` is set.
+
+        Every field edit comes through here. Jira refuses a quiet edit from anyone
+        who cannot administer the project, which becomes QuietEditRefused, so the
+        run can stop and say what to do rather than fail with a traceback or
+        notify watchers unasked. ``confirmed`` is for a caller that has already
+        asked, so prompt mode does not ask twice for one change.
+        """
         logger.debug(f"[_update] key:{key} field:{field} value:{value}")
-        if self._confirm():
-            self.client.issue(key).update(fields={field: value}, notify=False)
+        if not confirmed and not self._confirm():
+            return
+        try:
+            self.client.issue(key).update(fields={field: value}, notify=self.notify)
+        except JIRAError as e:
+            if e.status_code == 403 and _QUIET_EDIT_REFUSED in (e.text or ""):
+                raise QuietEditRefused(key) from e
+            raise
 
     def add_labels(self, bug: dict, jira: dict, current: list, new: list) -> None:
         value = current + new
@@ -131,9 +183,20 @@ class JiraClient:
             )
 
     def create_component(self, project_key: str, component_name: str):
+        """Create a component in the project, or say it would be created in preview.
+
+        Returns the component, a stand-in for one in preview, or None when it was
+        not created (declined in prompt mode, or it went missing), so the caller
+        treats it as absent rather than set a component that does not exist.
+        Jira lets only a project admin create one; a refusal is
+        CreateComponentRefused.
+        """
         from types import SimpleNamespace
 
         logger.debug(f"[create_component] {project_key} / {component_name}")
+        if self.mode == "prompt":
+            print(f"Create component {component_name!r} in {project_key}? It is added to the "
+                  "project for everyone, not just this issue.")
         if self._confirm():
             logger.info(f"[create_component] [{component_name}] in [{project_key}]")
             try:
@@ -141,6 +204,8 @@ class JiraClient:
                     name=component_name, project=project_key, description=""
                 )
             except Exception as e:
+                if isinstance(e, JIRAError) and e.status_code == 403:
+                    raise CreateComponentRefused(project_key, component_name) from e
                 if "already exists" in str(e).lower():
                     logger.warning(f"[create_component] {component_name!r} already exists, fetching it")
                     for comp in self.client.project_components(project_key):
@@ -149,9 +214,12 @@ class JiraClient:
                     logger.error(f"[create_component] {component_name!r} should exist but wasn't found")
                     return None
                 raise
-        # In log/prompt mode when declined: return a stub so sync_components can
-        # still call update_components and generate an audit log entry.
-        return SimpleNamespace(name=component_name)
+        if self.mode == "preview":
+            # What a real run would create, so the preview shows the change it makes.
+            logger.info(f"{Colors.YELLOW}Would create component {component_name!r} in {project_key}"
+                        f"{Colors.RESET}")
+            return SimpleNamespace(name=component_name)
+        return None  # declined in prompt mode: left absent
 
     def create_issue_link(self, bug: dict, jira: dict, link_type: str, inward_issue: str, outward_issue: str) -> None:
         change = f"{outward_issue} → ({link_type.lower()}) → {inward_issue}"
@@ -221,7 +289,8 @@ class JiraClient:
                             f"for {jira['key']}; transitioning without it then setting separately"
                         )
                         self.client.transition_issue(issue, transition=target["id"], fields={})
-                        issue.update(fields={"resolution": {"name": resolution}}, notify=False)
+                        # The transition was confirmed above, so this is part of it.
+                        self._update(jira["key"], "resolution", {"name": resolution}, confirmed=True)
                     else:
                         raise
 
@@ -238,11 +307,18 @@ class JiraClient:
         self._make_update(bug, jira, "assignee", current, new_label, "assigned_to", bug.get("assigned_to"))
         self._update(jira["key"], "assignee", None if new is None else {"id": new.accountId})
 
-    def update_components(self, bug: dict, jira: dict, current, new) -> None:
-        names = [c.name for c in new]
-        value = [{"name": n} for n in names]
-        self._make_update(bug, jira, "components", current, names)
-        self._update(jira["key"], "components", value)
+    def update_components(self, bug: dict, jira: dict, current, names, absent=()) -> None:
+        """Set an issue's components to ``names``, recording ``absent`` ones as drift too.
+
+        ``absent`` are components Bugzilla gives the bug that the project does not
+        have, so they are in the change recorded for the report but not in the
+        edit: Jira would refuse them. With none of the bug's components in the
+        project, there is nothing to set, as with JBI.
+        """
+        self._make_update(bug, jira, "components", current, sorted([*names, *absent]),
+                          absent=list(absent))
+        if names and sorted(names) != sorted(current):
+            self._update(jira["key"], "components", [{"name": n} for n in names])
 
     def update_summary(self, bug: dict, jira: dict, current, new) -> None:
         self._make_update(bug, jira, "summary", current, new, "summary", bug.get("summary", ""))
@@ -267,6 +343,4 @@ class JiraClient:
             bug, jira, "timeoriginalestimate",
             f"{current}h", f"{new}h", "estimated_time", bug.get("estimated_time")
         )
-        if self._confirm():
-            issue = self.client.issue(jira["key"])
-            issue.update(fields={"timetracking": {"originalEstimate": f"{new}h"}}, notify=False)
+        self._update(jira["key"], "timetracking", {"originalEstimate": f"{new}h"})

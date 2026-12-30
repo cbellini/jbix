@@ -190,12 +190,34 @@ class TestJiraClientUpdates:
     def test_update_components_calls_issue_update(self):
         j = make_jira(mode="apply")
         bug, jira = _make_infos()
-        comp = MagicMock()
-        comp.name = "Firefox::General"
-        j.update_components(bug, jira, [], [comp])
+        j.update_components(bug, jira, [], ["Firefox::General"])
         j.client.issue(jira["key"]).update.assert_called_once_with(
             fields={"components": [{"name": "Firefox::General"}]}, notify=False
         )
+
+    def test_absent_components_are_recorded_but_not_set(self):
+        j = make_jira(mode="apply")
+        bug, jira = _make_infos()
+        j.update_components(bug, jira, ["Old"], ["Firefox::General"], absent=["Core::Missing"])
+        [u] = j.updates
+        assert u["jira_after"] == ["Core::Missing", "Firefox::General"]
+        assert u["absent"] == ["Core::Missing"]
+        j.client.issue(jira["key"]).update.assert_called_once_with(
+            fields={"components": [{"name": "Firefox::General"}]}, notify=False
+        )
+
+    def test_with_only_absent_components_nothing_is_set(self):
+        j = make_jira(mode="apply")
+        bug, jira = _make_infos()
+        j.update_components(bug, jira, [], [], absent=["Core::Missing"])
+        assert j.updates[0]["absent"] == ["Core::Missing"]
+        j.client.issue.return_value.update.assert_not_called()
+
+    def test_nothing_is_set_when_only_absent_ones_differ(self):
+        j = make_jira(mode="apply")
+        bug, jira = _make_infos()
+        j.update_components(bug, jira, ["Firefox::General"], ["Firefox::General"], absent=["Core::Missing"])
+        j.client.issue.return_value.update.assert_not_called()
 
     def test_add_labels_calls_issue_update(self):
         j = make_jira(mode="apply")
@@ -526,3 +548,113 @@ class TestJiraClientIssueLinkDescriptions:
         j.client.create_issue_link.assert_called_once_with(
             "Blocks", inwardIssue=jira["key"], outwardIssue="FXP-200"
         )
+
+
+class TestApiUrl:
+    """API calls can go somewhere other than the site, as a service account's must."""
+
+    def test_client_uses_the_api_url(self, monkeypatch):
+        import jbix.jira as jira_mod
+        monkeypatch.setattr(jira_mod, "JIRA_API_URL", "https://api.atlassian.com/ex/jira/cloud-id")
+        with patch.object(jira_mod, "JIRA") as client:
+            jira_mod.JiraClient(mode="preview")
+        assert client.call_args.args[0] == "https://api.atlassian.com/ex/jira/cloud-id"
+
+    def test_api_url_defaults_to_the_site(self, monkeypatch):
+        import importlib
+
+        import jbix.jira as jira_mod
+        monkeypatch.delenv("JIRA_API_URL", raising=False)
+        monkeypatch.setenv("JIRA_URL", "https://example.atlassian.net")
+        # A reload makes new classes, which code imported earlier (jbix.py's
+        # `except QuietEditRefused`) would not recognise, so put the originals back.
+        classes = {name: getattr(jira_mod, name)
+                   for name in ("JiraClient", "QuietEditRefused", "CreateComponentRefused")}
+        try:
+            importlib.reload(jira_mod)
+            assert jira_mod.JIRA_API_URL == "https://example.atlassian.net"
+            assert jira_mod.JIRA_URL == "https://example.atlassian.net"
+        finally:
+            monkeypatch.undo()
+            importlib.reload(jira_mod)
+            for name, cls in classes.items():
+                setattr(jira_mod, name, cls)
+
+
+# ---------------------------------------------------------------------------
+# Quiet edits: Jira allows them only to project admins
+# ---------------------------------------------------------------------------
+
+from jira.exceptions import JIRAError  # noqa: E402
+
+from jbix.jira import CreateComponentRefused, QuietEditRefused  # noqa: E402
+
+_REFUSED = "To discard the user notification either admin or project admin permissions are required."
+
+
+class TestQuietEdits:
+    def test_edits_are_quiet_by_default(self):
+        j = make_jira()
+        j._update("FXP-1", "priority", {"name": "P1"})
+        j.client.issue.return_value.update.assert_called_once_with(
+            fields={"priority": {"name": "P1"}}, notify=False)
+
+    def test_notify_sends_the_edit_with_notifications(self):
+        j = make_jira()
+        j.notify = True
+        j._update("FXP-1", "labels", ["a"])
+        j.client.issue.return_value.update.assert_called_once_with(fields={"labels": ["a"]}, notify=True)
+
+    def test_a_refused_quiet_edit_names_the_issue_and_project(self):
+        j = make_jira()
+        j.client.issue.return_value.update.side_effect = JIRAError(status_code=403, text=_REFUSED)
+        with pytest.raises(QuietEditRefused) as refused:
+            j._update("DENG-1234", "labels", ["a"])
+        assert (refused.value.key, refused.value.project) == ("DENG-1234", "DENG")
+
+    def test_any_other_403_is_raised_as_it_is(self):
+        j = make_jira()
+        j.client.issue.return_value.update.side_effect = JIRAError(
+            status_code=403, text="You do not have permission to edit")
+        with pytest.raises(JIRAError):
+            j._update("DENG-1", "labels", ["a"])
+
+    def test_a_caller_that_has_confirmed_is_not_asked_again(self):
+        j = make_jira(mode="prompt")
+        with patch.object(j, "_ask") as ask:
+            j._update("FXP-1", "resolution", {"name": "Fixed"}, confirmed=True)
+        ask.assert_not_called()
+        j.client.issue.return_value.update.assert_called_once_with(
+            fields={"resolution": {"name": "Fixed"}}, notify=False)
+
+    def test_the_original_estimate_goes_through_the_same_edit(self):
+        j = make_jira()
+        j.client.issue.return_value.update.side_effect = JIRAError(status_code=403, text=_REFUSED)
+        bug, jira = _make_infos()
+        with pytest.raises(QuietEditRefused) as refused:
+            j.update_original_estimate(bug, jira, 1, 2)
+        assert refused.value.key == "FXP-100"
+
+
+class TestCreateComponentChoices:
+    def test_declined_in_prompt_mode_is_not_created_and_says_so(self, capsys):
+        j = make_jira(mode="prompt")
+        with patch.object(j, "_ask", return_value="n"):
+            assert j.create_component("SP3", "Core::Missing") is None
+        j.client.create_component.assert_not_called()
+        assert "Create component 'Core::Missing' in SP3?" in capsys.readouterr().out
+
+    def test_a_refusal_names_the_project_and_component(self):
+        j = make_jira(mode="apply")
+        j.client.create_component.side_effect = JIRAError(status_code=403, text="You do not have permission")
+        with pytest.raises(CreateComponentRefused) as refused:
+            j.create_component("SP3", "Core::Missing")
+        assert (refused.value.project, refused.value.name) == ("SP3", "Core::Missing")
+
+
+def test_preview_says_which_component_it_would_create(caplog):
+    import logging
+    j = make_jira(mode="preview")
+    with caplog.at_level(logging.INFO, logger="jbix.jira"):
+        j.create_component("SP3", "Core::Missing")
+    assert "Would create component 'Core::Missing' in SP3" in caplog.text

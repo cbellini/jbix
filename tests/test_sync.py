@@ -1,5 +1,6 @@
 """Tests for jbix/sync.py — all forward and reverse sync functions."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -310,7 +311,9 @@ class TestSyncComponents:
         )
 
         sync_components("FXP", [], bug_info, jira_info, j, jc)
-        j.update_components.assert_not_called()
+        # Not created, so recorded as absent: drift, with nothing to set.
+        j.update_components.assert_called_once_with(bug_info, jira_info, [], [],
+                                                     absent=["Firefox::NewComp"])
 
     def test_use_bug_component_default_uses_bare_name(self, bug_info, jira_info):
         """Default config (use_bug_component=True) → candidate is bare component name."""
@@ -371,7 +374,8 @@ class TestSyncComponents:
 
         sync_components("FXP", [], bug_info, jira_info, j, jc)
         j.create_component.assert_not_called()
-        j.update_components.assert_not_called()
+        j.update_components.assert_called_once_with(bug_info, jira_info, [], [],
+                                                     absent=["Firefox::NewComp"])
 
     def test_prefix_mode_component_only_when_no_product(self, bug_info, jira_info):
         """use_bug_component_with_product_prefix with no product → bare component name."""
@@ -387,7 +391,11 @@ class TestSyncComponents:
         j.update_components.assert_called_once()
 
     def test_multiple_candidates_one_missing(self, bug_info, jira_info):
-        """When two candidates are built but one already on issue, only missing one added."""
+        """With one candidate already on the issue, the edit keeps it, as JBI's does.
+
+        Setting the components replaces them, so passing only the missing one, as
+        jbix used to, would have removed the one already there.
+        """
         j = _make_jira()
         bug_info["product"] = "Firefox"
         bug_info["component"] = "Profiler"
@@ -400,11 +408,22 @@ class TestSyncComponents:
         jc = _jc(use_bug_component=True, use_bug_component_with_product_prefix=True)
 
         sync_components("FXP", [prefix_comp], bug_info, jira_info, j, jc)
-        # "Profiler" already on issue, only "Firefox::Profiler" is missing
-        j.update_components.assert_called_once()
-        new_comps = j.update_components.call_args[0][3]
-        assert prefix_comp in new_comps
-        assert already not in new_comps
+        j.update_components.assert_called_once_with(
+            bug_info, jira_info, ["Profiler"], ["Firefox::Profiler", "Profiler"], absent=[])
+
+    def test_a_component_the_project_lacks_is_absent_and_the_rest_still_set(self, bug_info, jira_info):
+        j = _make_jira()
+        bug_info["product"] = "Core"
+        bug_info["component"] = "Performance: General"
+        jira_info["components"] = []
+        custom = MagicMock()
+        custom.name = "My Team"
+        jc = _jc(use_bug_component=False, use_bug_component_with_product_prefix=True,
+                 set_custom_components=["My Team"])
+
+        sync_components("SP3", [custom], bug_info, jira_info, j, jc)
+        j.update_components.assert_called_once_with(
+            bug_info, jira_info, [], ["My Team"], absent=["Core::Performance: General"])
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +556,8 @@ class TestSyncStatus:
         bug_info["resolution"] = "FIXED"
         jira_info["status"] = "Open"
         jira_info["resolution"] = None
-        sync_status(bug_info, jira_info, j, STATUS_MAP, resolution_map=RESOLUTION_MAP)
+        sync_status(bug_info, jira_info, j, {**STATUS_MAP, "FIXED": "Done"},
+                    resolution_map=RESOLUTION_MAP)
         j.transition_issue.assert_called_once_with(
             bug_info, jira_info, "Open", "Done", resolution="Fixed"
         )
@@ -565,6 +585,36 @@ class TestSyncStatus:
         bug_info["status"] = "UNKNOWN_STATUS"
         sync_status(bug_info, jira_info, j, STATUS_MAP)
         j.transition_issue.assert_not_called()
+
+    def test_a_resolved_bug_is_looked_up_by_its_resolution_first(self, bug_info, jira_info):
+        """As JBI does: an INVALID bug is Cancelled, though RESOLVED alone maps to Done."""
+        j = _make_jira()
+        bug_info["status"] = "RESOLVED"
+        bug_info["resolution"] = "INVALID"
+        jira_info["status"] = "Open"
+        sync_status(bug_info, jira_info, j, {**STATUS_MAP, "INVALID": "Cancelled"})
+        j.transition_issue.assert_called_once_with(
+            bug_info, jira_info, "Open", "Cancelled", resolution=None
+        )
+
+    def test_a_resolution_the_map_lacks_is_skipped_not_looked_up_by_status(self, bug_info, jira_info):
+        """JBI does not fall back to the status, so neither does the comparison."""
+        j = _make_jira()
+        bug_info["status"] = "RESOLVED"
+        bug_info["resolution"] = "WORKSFORME"
+        jira_info["status"] = "Open"
+        sync_status(bug_info, jira_info, j, STATUS_MAP)
+        j.transition_issue.assert_not_called()
+
+    def test_an_unresolved_bug_is_looked_up_by_its_status(self, bug_info, jira_info):
+        j = _make_jira()
+        bug_info["status"] = "ASSIGNED"
+        bug_info["resolution"] = ""
+        jira_info["status"] = "Open"
+        sync_status(bug_info, jira_info, j, {**STATUS_MAP, "": "Never"})
+        j.transition_issue.assert_called_once_with(
+            bug_info, jira_info, "Open", "In Progress", resolution=None
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2026,3 +2076,15 @@ class TestReverseSyncAssignee:
             reverse_sync_assignee(bug_info, jira_info, b)
         b.update_assignee.assert_not_called()
         assert "no emailAddress" in caplog.text
+
+
+def test_a_created_component_is_created_once_for_every_issue_needing_it(bug_info, jira_info):
+    j = _make_jira()
+    j.create_component.side_effect = lambda project, name: SimpleNamespace(name=name)
+    bug_info["product"], bug_info["component"] = "Core", "Missing"
+    jc = _jc(use_bug_component=False, use_bug_component_with_product_prefix=True, create_components=True)
+    project_components: list = []
+    for key in ("SP3-1", "SP3-2"):
+        sync_components("SP3", project_components, bug_info, {**jira_info, "key": key, "components": []}, j, jc)
+    j.create_component.assert_called_once_with("SP3", "Core::Missing")
+    assert j.update_components.call_count == 2

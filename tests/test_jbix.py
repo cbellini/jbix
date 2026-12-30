@@ -1,6 +1,7 @@
 """Tests for functions in jbix.py — loaded via importlib to avoid name clash with jbix/ package."""
 
 import importlib.util
+import json
 import os
 import pathlib
 import time
@@ -67,6 +68,17 @@ class TestBuildParser:
         parser = jbix_main.build_parser()
         assert parser.parse_args(["--all-tags"]).all_tags is True
         assert parser.parse_args(["--tags", "fxp"]).all_tags is False
+
+    def test_data_dir_flag(self):
+        parser = jbix_main.build_parser()
+        assert str(parser.parse_args(["--tags", "fp", "--data-dir", "/d"]).data_dir) == "/d"
+        assert parser.parse_args(["--tags", "fp"]).data_dir is None
+
+    def test_exclude_tags_flag(self):
+        parser = jbix_main.build_parser()
+        args = parser.parse_args(["--all-tags", "--exclude-tags", "bz-ffx-core", "jbi-prodtest"])
+        assert args.exclude_tags == ["bz-ffx-core", "jbi-prodtest"]
+        assert parser.parse_args(["--tags", "fxp"]).exclude_tags is None
 
     def test_default_mode_is_check(self):
         parser = jbix_main.build_parser()
@@ -278,6 +290,139 @@ class TestCacheStatus:
 
 
 # ---------------------------------------------------------------------------
+# check_bugzilla_access
+# ---------------------------------------------------------------------------
+
+
+class TestCheckBugzillaAccess:
+    def test_key_allows_any_mode(self, capsys):
+        for mode in ("check", "preview", "prompt", "apply"):
+            jbix_main.check_bugzilla_access(mode, api_key="secret")
+        assert capsys.readouterr().out == ""
+
+    def test_check_mode_runs_anonymously_and_says_so(self, capsys):
+        jbix_main.check_bugzilla_access("check", api_key="")
+        assert "anonymous, public bugs only" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("mode", ["preview", "prompt", "apply"])
+    def test_other_modes_refuse_to_run_anonymously(self, mode):
+        with pytest.raises(SystemExit) as e:
+            jbix_main.check_bugzilla_access(mode, api_key="")
+        assert e.value.code == 1
+
+    def test_defaults_to_the_environment_key(self, monkeypatch):
+        monkeypatch.setattr(jbix_main, "BUGZILLA_API_KEY", None)
+        with pytest.raises(SystemExit):
+            jbix_main.check_bugzilla_access("apply")
+
+
+# ---------------------------------------------------------------------------
+# Per-project Jira cache and in-run memo
+# ---------------------------------------------------------------------------
+
+
+class TestJiraProjectCache:
+    ISSUES = {"DENG-1": {"key": "DENG-1", "resolution": None}}
+
+    @pytest.fixture(autouse=True)
+    def _in_tmp(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+
+    def test_cache_is_keyed_by_project_not_tag(self):
+        assert jbix_main._jira_cache_path("DENG") == pathlib.Path("cache", "jira_DENG.pickle")
+
+    def test_nothing_cached_means_fetch(self):
+        issues, status, fetched = jbix_main._load_jira_issues("DENG", {}, refresh=False)
+        assert issues is None
+        assert status == "miss"
+        assert fetched is True
+
+    def test_second_tag_on_a_project_reuses_this_runs_fetch(self):
+        memo: dict = {}
+        jbix_main._store_jira_issues("DENG", self.ISSUES, memo, "dataplatform", fetched=True)
+        issues, status, fetched = jbix_main._load_jira_issues("DENG", memo, refresh=True)
+        assert issues == self.ISSUES
+        assert status == "shared (dataplatform)"
+        assert fetched is True  # still new data, so the sibling tag records a snapshot
+
+    def test_each_tag_gets_its_own_copy(self):
+        # sync_status writes jira_info["resolution"] in place, even in check mode
+        memo: dict = {}
+        jbix_main._store_jira_issues("DENG", self.ISSUES, memo, "dataplatform", fetched=True)
+        first, _, _ = jbix_main._load_jira_issues("DENG", memo, refresh=False)
+        first["DENG-1"]["resolution"] = "Fixed"
+        second, _, _ = jbix_main._load_jira_issues("DENG", memo, refresh=False)
+        assert second["DENG-1"]["resolution"] is None
+
+    def test_fresh_cache_file_is_used_and_not_counted_as_fetched(self):
+        jbix_main._store_jira_issues("DENG", self.ISSUES, {}, "dataplatform", fetched=True)
+        memo: dict = {}
+        issues, status, fetched = jbix_main._load_jira_issues("DENG", memo, refresh=False)
+        assert issues == self.ISSUES
+        assert status.startswith("hit")
+        assert fetched is False
+        assert "DENG" in memo
+
+    def test_refresh_bypasses_the_file(self):
+        jbix_main._store_jira_issues("DENG", self.ISSUES, {}, "dataplatform", fetched=True)
+        issues, status, fetched = jbix_main._load_jira_issues("DENG", {}, refresh=True)
+        assert issues is None
+        assert status.startswith("forced")
+        assert fetched is True
+
+    def test_expired_file_means_fetch(self):
+        jbix_main._store_jira_issues("DENG", self.ISSUES, {}, "dataplatform", fetched=True)
+        old = time.time() - jbix_main.CACHE_TTL - 60
+        os.utime(jbix_main._jira_cache_path("DENG"), (old, old))
+        issues, _, _ = jbix_main._load_jira_issues("DENG", {}, refresh=False)
+        assert issues is None
+
+    def test_invalidate_drops_memo_and_file(self):
+        memo: dict = {}
+        jbix_main._store_jira_issues("DENG", self.ISSUES, memo, "dataplatform", fetched=True)
+        jbix_main._invalidate_jira_issues("DENG", memo)
+        assert memo == {}
+        assert not jbix_main._jira_cache_path("DENG").exists()
+        issues, _, _ = jbix_main._load_jira_issues("DENG", memo, refresh=False)
+        assert issues is None
+
+    def test_invalidate_without_cache_is_harmless(self):
+        jbix_main._invalidate_jira_issues("DENG", {})
+
+
+class TestFetchRemoteLinks:
+    @staticmethod
+    def _bugz_data(*keys):
+        return {1: {"jira": {k: {} for k in keys}}}
+
+    def test_fetches_only_paired_keys_without_links(self):
+        jira = MagicMock()
+        jira.client.remote_links.return_value = ["link"]
+        jira_issues = {
+            "DENG-1": {"remote_links": ["cached"]},  # fetched earlier for a sibling tag
+            "DENG-2": {},
+            "DENG-3": {},  # not paired with any bug
+        }
+        with patch.object(jbix_main.time, "sleep"):
+            fetched = jbix_main._fetch_remote_links_parallel(
+                jira_issues, self._bugz_data("DENG-1", "DENG-2", "DENG-9"), jira
+            )
+        assert fetched == 1
+        jira.client.remote_links.assert_called_once_with("DENG-2")
+        assert jira_issues["DENG-1"]["remote_links"] == ["cached"]
+        assert jira_issues["DENG-2"]["remote_links"] == ["link"]
+        assert "remote_links" not in jira_issues["DENG-3"]
+
+    def test_nothing_to_fetch_returns_zero(self):
+        jira = MagicMock()
+        fetched = jbix_main._fetch_remote_links_parallel(
+            {"DENG-1": {"remote_links": []}}, self._bugz_data("DENG-1"), jira
+        )
+        assert fetched == 0
+        jira.client.remote_links.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # _jira_key_from_link
 # ---------------------------------------------------------------------------
 
@@ -294,6 +439,27 @@ class TestJiraKeyFromLink:
     def test_non_jira_link(self):
         assert jbix_main._jira_key_from_link(
             "https://github.com/some/repo/issues/42") is None
+
+    @pytest.mark.parametrize("tail", [
+        "?atlOrigin=eyJpIjoiNzQ4ZjBmNTliNTU1NGY0YmI0YjczYWZjNThkOTNkMDMiLCJwIjoiaiJ9",
+        "#comment-123", "/", "?focusedCommentId=1",
+    ])
+    def test_query_fragment_and_slash_are_not_part_of_the_key(self, tail):
+        assert jbix_main._jira_key_from_link(
+            f"https://mozilla-hub.atlassian.net/browse/AIACT-148{tail}") == "AIACT-148"
+
+    def test_a_lowercase_key_is_the_same_issue(self):
+        assert jbix_main._jira_key_from_link(
+            "https://mozilla-hub.atlassian.net/browse/fxp-100") == "FXP-100"
+
+    @pytest.mark.parametrize("link", [
+        "https://mozilla-hub.atlassian.net/browse/FXP",          # a project, not an issue
+        "https://mozilla-hub.atlassian.net/browse/FXP-",
+        "https://mozilla-hub.atlassian.net/browse/FXP-12abc",    # not a whole key
+        "https://mozilla-hub.atlassian.net/browse/",
+    ])
+    def test_anything_but_an_issue_key_is_none(self, link):
+        assert jbix_main._jira_key_from_link(link) is None
 
     def test_bugzilla_link(self):
         assert jbix_main._jira_key_from_link(
@@ -320,6 +486,7 @@ class TestBugzillaResultsToDict:
         b.depends_on = []
         b.dupe_of = None
         b.estimated_time = 4.0
+        b.groups = []
         b.keywords = ["perf"]
         b.priority = "P2"
         b.product = "Firefox"
@@ -338,6 +505,14 @@ class TestBugzillaResultsToDict:
         assert bug["summary"] == "Test bug"
         assert bug["url"] == "https://bugzil.la/111"
         assert bug["id"] == 111
+
+    def test_flags_bugs_in_a_security_group_as_restricted(self):
+        public = self._make_raw_bug(111)
+        restricted = self._make_raw_bug(222)
+        restricted.groups = ["mozilla-employee-confidential"]
+        result = jbix_main._bugzilla_results_to_dict([public, restricted], "FXP", [])
+        assert result[111]["restricted"] is False
+        assert result[222]["restricted"] is True
 
     def test_extracts_jira_keys_from_see_also(self):
         raw = self._make_raw_bug(111, "FXP-100")
@@ -501,6 +676,19 @@ class TestFindBrokenLinks:
         assert jbix_main.find_broken_links(
             bugzilla_bugs, dropped, c, {}, tag="fxp", jira_issues={}, bugz=MagicMock()) == []
 
+    def test_restricted_bugs_are_left_out(self):
+        bugzilla_bugs = {
+            111: {"id": 111, "url": "https://bugzil.la/111", "restricted": True,
+                  "see_also_jira_keys": ["DEAD-9"]},
+            222: {"id": 222, "url": "https://bugzil.la/222",
+                  "see_also_jira_keys": ["DEAD-8"]},
+        }
+        dropped = [(111, "https://bugzil.la/111", "FXP-999")]
+        rows = jbix_main.find_broken_links(
+            bugzilla_bugs, dropped, self._client([]), {},
+            tag="fxp", jira_issues={}, bugz=MagicMock())
+        assert {(r["bug_id"], r["jira_key"]) for r in rows} == {(222, "DEAD-8")}
+
     def test_skips_external_bugs_and_clean_returns_empty(self):
         bugzilla_bugs = {
             999: {"id": 999, "external": True, "jira": {"X-1": {}}},
@@ -531,13 +719,21 @@ class TestLabelMatchesTag:
 class TestFindOrphanedIssues:
     _PREFIX = "https://mozilla-hub.atlassian.net/browse/"
 
-    def _bug(self, bug_id, whiteboard, see_also_keys):
+    def _bug(self, bug_id, whiteboard, see_also_keys, groups=()):
         """Mock bug whose see_also holds full browse URLs for the given keys."""
         return MagicMock(
             id=bug_id,
             whiteboard=whiteboard,
             see_also=[f"{self._PREFIX}{k}" for k in see_also_keys],
+            groups=list(groups),
         )
+
+    def test_restricted_bug_orphan_is_left_out(self):
+        jira_issues = {"FXPE-10": {"labels": ["bugzilla", "fxpe"]}}
+        bugz = MagicMock()
+        bugz.client.query.return_value = [
+            self._bug(2008619, "[necko-triaged]", ["FXPE-10"], groups=["core-security"])]
+        assert jbix_main.find_orphaned_issues("fxpe", {}, jira_issues, bugz) == []
 
     def test_whiteboard_removed_orphan(self):
         bugzilla_bugs = {1: {"id": 1, "jira": {"FXPE-5": {}}}}  # linked, not orphan
@@ -591,7 +787,7 @@ class TestFindOrphanedIssues:
         jira_issues = {"FXPE-10": {"labels": ["bugzilla", "fxpe"]}}
         bugz = MagicMock()
         bugz.client.query.return_value = [
-            MagicMock(id=2008619, whiteboard="[necko-triaged]",
+            MagicMock(id=2008619, whiteboard="[necko-triaged]", groups=[],
                       see_also=["https://jira.mozilla.com/browse/FXPE-10"])]
         rows = jbix_main.find_orphaned_issues("fxpe", {}, jira_issues, bugz)
         assert rows[0]["jira_key"] == "FXPE-10"
@@ -628,7 +824,7 @@ class TestFindOrphanedIssues:
         assert q["f2"] == "see_also" and q["o2"] == "substring"
         assert q["v2"] == "/browse/FXPE-1"  # host-agnostic: matches either host
         assert q["f3"] == "CP"
-        assert q["include_fields"] == ["id", "whiteboard", "see_also"]
+        assert q["include_fields"] == ["id", "whiteboard", "see_also", "groups"]
 
 
 class TestWriteBrokenLinksCsv:
@@ -974,3 +1170,127 @@ class TestFetchBugzilla:
             result = jbix_main._fetch_bugzilla("fxp", bugz)
         assert result == []
         assert bugz.client.query.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Moved and missing Jira keys, remembered between runs
+# ---------------------------------------------------------------------------
+
+
+class TestKeyMoves:
+    from datetime import date as _date
+    TODAY = _date(2026, 11, 21)
+
+    def test_keeps_only_moves_and_missing_keys(self, tmp_path):
+        path = tmp_path / "moves.json"
+        cache = {"GENAI-1": "AIFE-1", "FXP-2": "FXP-2", "OLD-3": jbix_main._KEY_MISSING}
+        assert jbix_main.save_key_moves(cache, {}, path, today=self.TODAY) == 2
+        saved = json.loads(path.read_text())
+        assert saved == {"GENAI-1": {"key": "AIFE-1", "checked": "2026-11-21"},
+                         "OLD-3": {"key": None, "checked": "2026-11-21"}}
+
+    def test_round_trip_seeds_the_next_run(self, tmp_path):
+        path = tmp_path / "moves.json"
+        jbix_main.save_key_moves({"GENAI-1": "AIFE-1", "OLD-3": jbix_main._KEY_MISSING}, {},
+                                 path, today=self.TODAY)
+        cache, checked = jbix_main.load_key_moves(path, today=self.TODAY)
+        assert cache == {"GENAI-1": "AIFE-1", "OLD-3": jbix_main._KEY_MISSING}
+        assert checked == {"GENAI-1": self.TODAY, "OLD-3": self.TODAY}
+
+    def test_remembered_entries_keep_the_day_they_were_checked(self, tmp_path):
+        from datetime import timedelta
+        path = tmp_path / "moves.json"
+        earlier = self.TODAY - timedelta(days=10)
+        jbix_main.save_key_moves({"GENAI-1": "AIFE-1"}, {}, path, today=earlier)
+        cache, checked = jbix_main.load_key_moves(path, today=self.TODAY)
+        cache["GENAI-2"] = "AIFE-2"  # learned this run
+        jbix_main.save_key_moves(cache, checked, path, today=self.TODAY)
+        saved = json.loads(path.read_text())
+        assert saved["GENAI-1"]["checked"] == earlier.isoformat()
+        assert saved["GENAI-2"]["checked"] == "2026-11-21"
+
+    def test_entries_are_rechecked_after_the_window(self, tmp_path):
+        from datetime import timedelta
+        path = tmp_path / "moves.json"
+        old = self.TODAY - timedelta(days=jbix_main.KEY_RECHECK_DAYS)
+        jbix_main.save_key_moves({"GENAI-1": "AIFE-1"}, {}, path, today=old)
+        assert jbix_main.load_key_moves(path, today=self.TODAY) == ({}, {})
+
+    @pytest.mark.parametrize("content", [None, "not json", '{"A-1": {"key": "B-1"}}',
+                                         '{"A-1": {"key": "B-1", "checked": "soon"}}'])
+    def test_missing_or_unreadable_entries_are_ignored(self, tmp_path, content):
+        path = tmp_path / "moves.json"
+        if content is not None:
+            path.write_text(content)
+        assert jbix_main.load_key_moves(path, today=self.TODAY) == ({}, {})
+
+    def test_a_remembered_move_needs_no_lookup(self):
+        client = MagicMock()
+        mapping = jbix_main._resolve_jira_keys(
+            {"GENAI-1", "OLD-3"}, client, {"GENAI-1": "AIFE-1", "OLD-3": jbix_main._KEY_MISSING})
+        assert mapping == {"GENAI-1": "AIFE-1"}
+        client.search_issues.assert_not_called()
+        client.issue.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Orphans whose bug is restricted are not broken links
+# ---------------------------------------------------------------------------
+
+
+class TestRestrictedOrphans:
+    @staticmethod
+    def _link(url):
+        return MagicMock(object=MagicMock(url=url))
+
+    def test_bug_ids_come_from_remote_links_and_are_remembered(self):
+        client = MagicMock()
+        client.remote_links.return_value = [
+            self._link("https://bugzilla.mozilla.org/show_bug.cgi?id=1000001"),
+            self._link("https://bugzil.la/42"), self._link("https://example.com/not-a-bug")]
+        cache = {}
+        assert jbix_main._orphan_bug_ids("FXP-50", client, cache) == [42, 1000001]
+        assert jbix_main._orphan_bug_ids("FXP-50", client, cache) == [42, 1000001]
+        client.remote_links.assert_called_once()  # the second came from the cache
+
+    def test_a_bug_is_restricted_if_visible_in_a_group_or_refused_as_unauthorised(self):
+        from bugzilla.exceptions import BugzillaError
+        bugz = MagicMock()
+        bugz.client.query.return_value = [MagicMock(id=1, groups=[]),
+                                          MagicMock(id=2, groups=["core-security"])]
+
+        def getbug(bug_id, **kw):  # 3 and 4 are not returned by the query
+            raise BugzillaError("no", code=102 if bug_id == 3 else 101)
+
+        bugz.client.getbug.side_effect = getbug
+        assert jbix_main._restricted_bugs([1, 2, 3, 4], bugz) == {2, 3}
+        assert bugz.client.query.call_args.args[0]["id"] == "1,2,3,4"  # one batched query
+        assert {c.args[0] for c in bugz.client.getbug.call_args_list} == {3, 4}
+
+    def test_an_orphan_whose_bug_is_restricted_is_left_out(self):
+        from bugzilla.exceptions import BugzillaError
+        jira_issues = {k: {"labels": ["bugzilla", "fxp"]} for k in ("FXP-1", "FXP-2")}
+        bugz = MagicMock()
+        bugz.client.query.return_value = []  # nothing visible, by see-also or by id
+        bugz.client.getbug.side_effect = lambda bug_id, **kw: (_ for _ in ()).throw(
+            BugzillaError("no", code=102 if bug_id == 11 else 101))
+        client = MagicMock()
+        client.remote_links.side_effect = lambda key: (
+            [self._link(f"https://bugzil.la/{11 if key == 'FXP-1' else 22}")])
+        rows = jbix_main.find_orphaned_issues("fxp", {}, jira_issues, bugz, jira_client=client)
+        assert [r["jira_key"] for r in rows] == ["FXP-2"]  # FXP-1's bug is restricted
+        assert rows[0]["reason"] == "stale-label"
+
+    def test_without_a_jira_client_nothing_is_looked_up(self):
+        bugz = MagicMock()
+        bugz.client.query.return_value = []
+        rows = jbix_main.find_orphaned_issues(
+            "fxp", {}, {"FXP-1": {"labels": ["bugzilla", "fxp"]}}, bugz)
+        assert [r["jira_key"] for r in rows] == ["FXP-1"]
+        bugz.client.getbug.assert_not_called()
+
+    def test_orphan_bugs_round_trip(self, tmp_path):
+        from datetime import date
+        path = tmp_path / "orphans.json"
+        jbix_main.save_orphan_bugs({"FXP-1": [11], "FXP-2": []}, {}, path, today=date(2026, 11, 22))
+        assert jbix_main.load_orphan_bugs(path, today=date(2026, 11, 22))[0] == {"FXP-1": [11], "FXP-2": []}

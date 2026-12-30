@@ -14,9 +14,9 @@ from collections import defaultdict
 
 from jbix.bugzilla import (
     BUGZILLA_URL,
-    BZ_FETCH_BATCH_SIZE,
     BugzillaClient,
     build_component_query,
+    retry_on_transient,
 )
 from jbix.constants import JIRA_SEVERITY_FIELD, Colors
 from jbix.fuzzy import (
@@ -111,16 +111,18 @@ def compute_health_metrics(
 
 
 def _bz_count(bugz: BugzillaClient, query: dict) -> int:
-    """Return the total number of bugs matching query, paginating past the 10k limit."""
-    total = 0
-    offset = 0
-    while True:
-        batch = bugz.client.query({**query, "limit": BZ_FETCH_BATCH_SIZE, "offset": offset})
-        total += len(batch)
-        if len(batch) < BZ_FETCH_BATCH_SIZE:
-            break
-        offset += BZ_FETCH_BATCH_SIZE
-    return total
+    """Return the number of bugs matching query, in a single count_only request.
+
+    python-bugzilla's query() expects a "bugs" key, which a count_only response
+    lacks, so this goes to the REST backend directly. Paging fields are dropped:
+    Bugzilla ignores them for a count, and include_fields has nothing to shape.
+    """
+    params = {k: v for k, v in query.items() if k not in ("include_fields", "limit", "offset")}
+    result = retry_on_transient(
+        lambda: bugz.client._backend.bug_search({**params, "count_only": 1}),
+        description="Bugzilla bug count",
+    )
+    return int(result["bug_count"])
 
 
 def _bugzilla_metrics(
@@ -361,8 +363,10 @@ _FIELD_DISPLAY: dict[str, str] = {
     "status": "status",
     "resolution": "resolution",
     "severity": "severity",
-    "issue_links": "issue_links",
-    "remote_links": "remote_links",
+    "issue_links": "links",
+    "remote_links": "remote links",
+    # A transition that sets a resolution too, e.g. "Backlog (none)" → "Done (Won't Do)"
+    "status (resolution)": "status",
     "issuetype": "type",
     "timeoriginalestimate": "time_tracking",
     "duedate": "deadline",
@@ -387,6 +391,16 @@ _FLAG_TO_JIRA_FIELDS: dict[str, list[str]] = {
     "see_also": ["issue_links"],
     "remote_links": ["remote_links"],
 }
+
+
+def _row_value(value) -> str | list[str]:
+    """A drift row's before/after value as JSON: a list stays a list, so a reader can
+    show what would be added and removed; anything else becomes its text."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        return sorted(str(v) for v in value)
+    return str(value)
 
 
 def _diff_metrics(updates: list[dict], bugzilla_bugs: dict, enabled: set[str]) -> dict | None:
@@ -414,37 +428,45 @@ def _diff_metrics(updates: list[dict], bugzilla_bugs: dict, enabled: set[str]) -
     if not jira_fields_to_show:
         return None
 
-    # Order: follow _FIELD_DISPLAY order, then any remainder alphabetically
-    ordered = [f for f in _FIELD_DISPLAY if f in jira_fields_to_show]
-    ordered += sorted(jira_fields_to_show - set(_FIELD_DISPLAY))
+    # Tally by display name, not by Jira field: several Jira fields share one name
+    # (both severity fields; "status (resolution)" is a status change), and a pair
+    # counts once per name however many of its fields differ.
+    def display(jira_field: str) -> str:
+        return _FIELD_DISPLAY.get(jira_field, jira_field)
 
-    # Tally distinct (bug_url, jira_url) pairs that differed, per jira_field
+    # Order: follow _FIELD_DISPLAY order, then any remainder alphabetically
+    ordered: list[str] = []
+    for f in [f for f in _FIELD_DISPLAY if f in jira_fields_to_show] + sorted(
+            jira_fields_to_show - set(_FIELD_DISPLAY)):
+        if display(f) not in ordered:
+            ordered.append(display(f))
+
     seen: dict[str, set] = defaultdict(set)
     for u in updates:
-        seen[u["jira_field"]].add((u["bug_url"], u["jira_url"]))
+        seen[display(u["jira_field"])].add((u["bug_url"], u["jira_url"]))
 
     fields = []
-    for field in ordered:
-        n = len(seen.get(field, set()))
-        fields.append({
-            "field": field,
-            "name": _FIELD_DISPLAY.get(field, field),
-            "n": n,
-            "pct": n / total_pairs,
-        })
+    for name in ordered:
+        n = len(seen.get(name, set()))
+        fields.append({"field": name, "name": name, "n": n, "pct": n / total_pairs})
 
     drifted_pairs = len({pair for pairs in seen.values() for pair in pairs})
 
-    # Per-field repair rows (one per update) for the per-tag detail report.
+    # Per-field repair rows (one per update) for the per-tag detail report. A
+    # restricted bug's rows are left out, since before/after can carry its summary;
+    # it still counts towards the totals above, which reveal nothing about it.
+    restricted = {b["url"] for b in bugzilla_bugs.values() if b.get("restricted")}
     rows = [
         {
             "bug_url": u["bug_url"],
             "jira_url": u["jira_url"],
-            "field": _FIELD_DISPLAY.get(u["jira_field"], u["jira_field"]),
-            "before": "" if u["jira_before"] is None else str(u["jira_before"]),
-            "after": "" if u["jira_after"] is None else str(u["jira_after"]),
+            "field": display(u["jira_field"]),
+            "before": _row_value(u["jira_before"]),
+            "after": _row_value(u["jira_after"]),
+            **({"absent": sorted(u["absent"])} if u.get("absent") else {}),
         }
         for u in updates
+        if u["bug_url"] not in restricted
     ]
 
     return {
@@ -453,7 +475,22 @@ def _diff_metrics(updates: list[dict], bugzilla_bugs: dict, enabled: set[str]) -
         "drifted_pairs": drifted_pairs,
         "drift_pct": drifted_pairs / total_pairs,
         "rows": rows,
+        "missing_components": _missing_components(rows),
     }
+
+
+def _missing_components(rows: list[dict]) -> list[dict]:
+    """Each component the Jira project lacks, with the issues that need it, most first.
+
+    A sync cannot set these until the component exists, so the report lists them
+    once per component, which is how they are fixed, rather than once per issue.
+    """
+    issues: dict[str, list[str]] = defaultdict(list)
+    for r in rows:
+        for name in r.get("absent") or []:
+            issues[name].append(r["jira_url"])
+    return [{"name": name, "jira_urls": sorted(urls)}
+            for name, urls in sorted(issues.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
 
 
 def run_diff_check(updates: list[dict], bugzilla_bugs: dict, enabled: set[str]) -> dict | None:
